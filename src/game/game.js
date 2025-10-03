@@ -5,6 +5,7 @@ import { InputManager } from '../engine/input.js';
 import { PlayerController } from './controllers/playerController.js';
 import { CpuController } from './controllers/cpuController.js';
 import { SoundBank } from './assets.js';
+import { VfxSystem } from './vfx.js';
 
 const ROUND_TIME = 60000;
 
@@ -16,6 +17,7 @@ export class Game {
     this.arena = new Arena({ width: canvas.width, height: canvas.height });
     this.ui = new UI({ width: canvas.width, height: canvas.height });
     this.sound = new SoundBank();
+    this.vfx = new VfxSystem();
 
     this.input = new InputManager();
     this.playerController = new PlayerController(this.input);
@@ -55,6 +57,7 @@ export class Game {
 
   update(delta) {
     this.arena.update(delta);
+    this.vfx.update(delta);
     this.#updateFacing();
 
     const passiveIntent = this.#neutralIntent();
@@ -153,12 +156,25 @@ export class Game {
     const blocked = defender.blocking && defender.isAlive();
 
     for (const hb of hitboxes) {
-      if (rectOverlap(hurtbox, hb)) {
-        const result = defender.takeHit({ attack, fromLeft, blocked });
-        attack.registered = true;
-        this.sound.play(result.blocked ? 'block' : 'hit');
-        break;
+      const overlap = rectIntersection(hurtbox, hb);
+      if (!overlap) {
+        continue;
       }
+      const result = defender.takeHit({ attack, fromLeft, blocked });
+      attack.registered = true;
+      this.sound.play(result.blocked ? 'block' : 'hit');
+      const contactPoint = {
+        x: overlap.x + overlap.width / 2,
+        y: overlap.y + overlap.height / 2,
+      };
+      this.vfx.spawnHitSpark({
+        x: contactPoint.x,
+        y: contactPoint.y,
+        blocked: result.blocked,
+        strength: attack.damage,
+        facingLeft: attacker.facingLeft,
+      });
+      break;
     }
   }
 
@@ -206,6 +222,7 @@ export class Game {
 
   #startRound() {
     const bounds = this.arena.getBounds();
+    this.vfx.clear();
     this.fighters[0].resetForRound(bounds.left + 140, bounds.floor);
     this.fighters[1].resetForRound(bounds.right - 140, bounds.floor);
     this.fighters[0].setFacingLeft(false);
@@ -222,6 +239,7 @@ export class Game {
     this.matchWinner = null;
     this.roundNumber = 1;
     this.roundHistory = [];
+    this.vfx.clear();
     this.fighters.forEach((fighter) => {
       fighter.roundsWon = 0;
       fighter.health = fighter.maxHealth;
@@ -236,6 +254,7 @@ export class Game {
   render() {
     this.arena.render(this.ctx);
     this.fighters.forEach((fighter) => fighter.render(this.ctx, { debug: this.debug }));
+    this.vfx.render(this.ctx);
 
     this.ui.render(this.ctx, {
       players: this.fighters.map((fighter) => ({
@@ -313,4 +332,15 @@ function rectOverlap(a, b) {
     a.y < b.y + b.height &&
     a.y + a.height > b.y
   );
+}
+
+function rectIntersection(a, b) {
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.width, b.x + b.width);
+  const y2 = Math.min(a.y + a.height, b.y + b.height);
+  if (x2 <= x1 || y2 <= y1) {
+    return null;
+  }
+  return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
 }

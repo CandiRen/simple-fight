@@ -73,6 +73,10 @@ export class Fighter {
     this.knockdownTimer = 0;
     this.introDuration = 1200;
     this.debug = false;
+    this.poseAngles = this.#defaultPose();
+    this.renderDelta = 16;
+    this.motionTrails = [];
+    this.trailTimer = 0;
   }
 
   get hurtbox() {
@@ -116,9 +120,17 @@ export class Fighter {
     this.grounded = true;
     this.currentAttack = null;
     this.knockdownTimer = 0;
+    this.poseAngles = this.#defaultPose();
+    this.renderDelta = 16;
+    this.motionTrails = [];
+    this.trailTimer = 0;
   }
 
   update(delta, intent, context) {
+    this.renderDelta = delta;
+    if (this.trailTimer > 0) {
+      this.trailTimer = Math.max(0, this.trailTimer - delta);
+    }
     this.stateTime += delta;
 
     if (this.state === 'victory' || this.state === 'defeat') {
@@ -384,193 +396,132 @@ export class Fighter {
   render(ctx, { debug = false } = {}) {
     const hurtbox = this.hurtbox;
     const palette = getPalette(this.color);
+    const targets = this.#computePoseTargets();
+    const dt = this.renderDelta ?? 16;
+    const smoothing = clamp(1 - Math.exp(-dt / 110), 0.05, 0.45);
+
+    this.#decayTrails(dt);
+
+    ['frontArm', 'backArm', 'frontLeg', 'backLeg', 'spine'].forEach((key) => {
+      const current = this.poseAngles[key] ?? targets[key];
+      this.poseAngles[key] = lerpAngle(current, targets[key], smoothing);
+    });
 
     ctx.save();
     ctx.translate(this.position.x, this.position.y);
     ctx.scale(this.facingLeft ? -1 : 1, 1);
 
     const bodyHeight = this.crouching ? this.height * 0.7 : this.height;
-    const bodyTop = -bodyHeight;
-    const shoulderY = bodyTop + bodyHeight * 0.32;
-    const hipY = bodyTop + bodyHeight * 0.68;
-    const walkCycle = Math.sin(this.stateTime / 130);
+    const legLength = bodyHeight * 0.62;
+    const armLength = bodyHeight * 0.48;
+    const torsoLength = bodyHeight * 0.45;
+    const hipY = -legLength + 6;
 
-    let frontArmAngle = -0.2;
-    let backArmAngle = 0.28;
-    let frontLegAngle = 0.12;
-    let backLegAngle = -0.08;
+    const computeEnd = (start, angle, length) => ({
+      x: start.x + Math.cos(angle) * length,
+      y: start.y + Math.sin(angle) * length,
+    });
 
-    if (this.state === 'walk') {
-      frontArmAngle -= walkCycle * 0.6;
-      backArmAngle += walkCycle * 0.6;
-      frontLegAngle -= walkCycle * 0.35;
-      backLegAngle += walkCycle * 0.35;
-    }
+    const hip = { x: 0, y: hipY };
+    const spineAngle = -Math.PI / 2 + this.poseAngles.spine;
+    const shoulder = computeEnd(hip, spineAngle, torsoLength);
 
-    if (!this.grounded) {
-      frontLegAngle = 0.25;
-      backLegAngle = -0.15;
-      frontArmAngle = -0.45;
-      backArmAngle = 0.22;
-    }
+    const backHip = { x: -12, y: hipY };
+    const frontHip = { x: 12, y: hipY };
+    const backShoulder = { x: shoulder.x - 10, y: shoulder.y };
+    const frontShoulder = { x: shoulder.x + 10, y: shoulder.y };
 
-    if (this.crouching) {
-      frontLegAngle = 0.7;
-      backLegAngle = -0.65;
-      frontArmAngle = 0.35;
-      backArmAngle = -0.35;
-    }
+    const backLegAngle = Math.PI / 2 + this.poseAngles.backLeg;
+    const frontLegAngle = Math.PI / 2 + this.poseAngles.frontLeg;
+    const backArmAngle = this.poseAngles.backArm;
+    const frontArmAngle = this.poseAngles.frontArm;
 
-    if (this.state === 'block' || this.state === 'blockstun') {
-      frontArmAngle = 0.65;
-      backArmAngle = -0.65;
-    }
+    const backFoot = computeEnd(backHip, backLegAngle, legLength);
+    const frontFoot = computeEnd(frontHip, frontLegAngle, legLength);
+    const backHand = computeEnd(backShoulder, backArmAngle, armLength);
+    const frontHand = computeEnd(frontShoulder, frontArmAngle, armLength);
 
-    if (this.state === 'hitstun') {
-      frontArmAngle = -0.85;
-      backArmAngle = -0.4;
-      frontLegAngle = -0.1;
-      backLegAngle = -0.4;
-    }
+    this.#maybeCreateTrails({ frontShoulder, frontHand, frontHip, frontFoot, palette });
 
-    if (this.state === 'knockdown' || this.state === 'defeat') {
-      frontArmAngle = -1.2;
-      backArmAngle = -0.9;
-      frontLegAngle = -0.6;
-      backLegAngle = -0.8;
-    }
-
-    if (this.state === 'attack' && this.currentAttack) {
-      const attackName = this.currentAttack.name;
-      if (attackName === 'light jab') {
-        frontArmAngle = -1.05;
-        backArmAngle = 0.45;
-      } else if (attackName === 'heavy kick') {
-        frontLegAngle = -1.1;
-        backLegAngle = 0.2;
-        frontArmAngle = -0.2;
-        backArmAngle = 0.55;
-      } else if (attackName === 'dragon upper') {
-        frontArmAngle = -1.4;
-        backArmAngle = -0.2;
-      }
-    }
-
-    const drawLimb = (opts) => {
-      const { x, y, length, thickness, angle, color, endColor } = opts;
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(angle);
-      ctx.fillStyle = color;
-      ctx.fillRect(0, -thickness / 2, length, thickness);
-      ctx.fillStyle = endColor ?? color;
+    const drawSegment = (start, end, width, color) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.ellipse(length, 0, thickness * 0.65, thickness * 0.65, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      ctx.moveTo(start.x, start.y);
+      ctx.lineTo(end.x, end.y);
+      ctx.stroke();
     };
 
-    const limbLengthArm = bodyHeight * 0.48;
-    const limbLengthLeg = bodyHeight * 0.55;
-    const armThickness = 14;
-    const legThickness = 18;
+    const drawJoint = (point, radius, color) => {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
+      ctx.fill();
+    };
 
-    // Back leg
-    drawLimb({
-      x: -18,
-      y: hipY,
-      length: limbLengthLeg,
-      thickness: legThickness,
-      angle: backLegAngle,
-      color: palette.shadow,
-      endColor: palette.boot,
-    });
-
-    // Front leg
-    drawLimb({
-      x: 18,
-      y: hipY,
-      length: limbLengthLeg,
-      thickness: legThickness,
-      angle: frontLegAngle,
-      color: palette.mid,
-      endColor: palette.boot,
-    });
+    // Legs
+    drawSegment(backHip, backFoot, 9, palette.shadow);
+    drawSegment(frontHip, frontFoot, 11, palette.mid);
+    drawJoint(backFoot, 4, palette.boot);
+    drawJoint(frontFoot, 5, palette.boot);
 
     // Torso
-    ctx.fillStyle = palette.main;
-    if (ctx.roundRect) {
-      ctx.beginPath();
-      ctx.roundRect(-this.width / 2, bodyTop, this.width, bodyHeight, 18);
-      ctx.fill();
-    } else {
-      ctx.fillRect(-this.width / 2, bodyTop, this.width, bodyHeight);
-    }
+    drawSegment(hip, shoulder, 10, palette.main);
+    drawJoint(hip, 5, palette.accent);
+    drawJoint(shoulder, 4, palette.accent);
 
-    // Belt/accent
-    ctx.fillStyle = palette.accent;
-    ctx.fillRect(-this.width / 2, hipY - 8, this.width, 12);
-
-    // Back arm
-    drawLimb({
-      x: -this.width / 2 + 24,
-      y: shoulderY,
-      length: limbLengthArm,
-      thickness: armThickness,
-      angle: backArmAngle,
-      color: palette.shadow,
-      endColor: palette.glove,
-    });
-
-    // Front arm
-    drawLimb({
-      x: this.width / 2 - 24,
-      y: shoulderY,
-      length: limbLengthArm,
-      thickness: armThickness,
-      angle: frontArmAngle,
-      color: palette.mid,
-      endColor: palette.glove,
-    });
+    // Arms
+    drawSegment(backShoulder, backHand, 7, palette.shadow);
+    drawSegment(frontShoulder, frontHand, 8, palette.mid);
+    drawJoint(backShoulder, 4, palette.accent);
+    drawJoint(frontShoulder, 4, palette.accent);
+    drawJoint(backHand, 4, palette.glove);
+    drawJoint(frontHand, 4.5, palette.glove);
 
     // Head
-    const headY = bodyTop + 34;
-    ctx.fillStyle = '#f5d1a5';
+    const headCenter = {
+      x: shoulder.x,
+      y: shoulder.y - torsoLength * 0.35,
+    };
+    const headRadius = bodyHeight * 0.11;
+    ctx.fillStyle = '#f7d9b8';
     ctx.beginPath();
-    ctx.arc(0, headY, 22, 0, Math.PI * 2);
+    ctx.arc(headCenter.x, headCenter.y, headRadius, 0, Math.PI * 2);
     ctx.fill();
 
-    // Simple band / eyes
-    ctx.fillStyle = 'rgba(0,0,0,0.65)';
-    ctx.fillRect(-16, headY - 6, 32, 8);
-    ctx.fillStyle = '#d9f1ff';
-    ctx.fillRect(-10, headY - 3, 8, 3);
-    ctx.fillRect(2, headY - 3, 8, 3);
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(headCenter.x, headCenter.y + 2, headRadius * 0.65, Math.PI * 0.05, Math.PI - Math.PI * 0.05);
+    ctx.stroke();
 
     if (this.state === 'attack' && this.currentAttack?.name === 'dragon upper' && this.isAttacking()) {
       ctx.save();
-      ctx.translate(this.width / 2 + 12, shoulderY - 24);
-      ctx.rotate(-Math.PI / 3);
+      ctx.translate(frontHand.x, frontHand.y);
+      ctx.rotate(frontArmAngle - Math.PI / 8);
       const gradient = ctx.createLinearGradient(0, 0, 120, 0);
       gradient.addColorStop(0, 'rgba(255,180,80,0.0)');
-      gradient.addColorStop(0.4, 'rgba(255,220,120,0.65)');
-      gradient.addColorStop(1, 'rgba(255,255,255,0.85)');
+      gradient.addColorStop(0.4, 'rgba(255,220,120,0.55)');
+      gradient.addColorStop(1, 'rgba(255,255,255,0.8)');
       ctx.fillStyle = gradient;
       ctx.beginPath();
-      ctx.moveTo(0, -14);
-      ctx.lineTo(120, -6);
-      ctx.lineTo(120, 6);
-      ctx.lineTo(0, 14);
+      ctx.moveTo(0, -6);
+      ctx.lineTo(120, -2);
+      ctx.lineTo(120, 8);
+      ctx.lineTo(0, 4);
       ctx.closePath();
       ctx.fill();
       ctx.restore();
     }
 
+    this.#renderTrails(ctx);
+
     // State overlay text
     ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
     ctx.font = '16px "Segoe UI"';
     ctx.textAlign = 'center';
-    ctx.fillText(this.state.toUpperCase(), 0, bodyTop - 16);
+    ctx.fillText(this.state.toUpperCase(), 0, hipY - torsoLength - headRadius - 18);
 
     ctx.restore();
 
@@ -583,6 +534,185 @@ export class Fighter {
       hitboxes.forEach((hb) => ctx.strokeRect(hb.x, hb.y, hb.width, hb.height));
       ctx.restore();
     }
+  }
+
+  #decayTrails(delta) {
+    if (!this.motionTrails.length) return;
+    for (let i = this.motionTrails.length - 1; i >= 0; i -= 1) {
+      const trail = this.motionTrails[i];
+      trail.life -= delta;
+      if (trail.life <= 0) {
+        this.motionTrails.splice(i, 1);
+      }
+    }
+  }
+
+  #renderTrails(ctx) {
+    if (!this.motionTrails.length) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    this.motionTrails.forEach((trail) => {
+      const t = clamp(trail.life / trail.maxLife, 0, 1);
+      ctx.strokeStyle = colorWithAlpha(trail.color, 0.2 + t * 0.5);
+      ctx.lineWidth = 1 + trail.width * (0.3 + t * 0.7);
+      ctx.lineCap = 'round';
+      ctx.shadowColor = colorWithAlpha(trail.color, 0.35 * t);
+      ctx.shadowBlur = 18 * t;
+      ctx.beginPath();
+      ctx.moveTo(trail.start.x, trail.start.y);
+      ctx.lineTo(trail.end.x, trail.end.y);
+      ctx.stroke();
+    });
+    ctx.restore();
+  }
+
+  #addTrailSegment({ start, end, width, color, life }) {
+    if (this.trailTimer > 0) return;
+    this.motionTrails.push({
+      start: { ...start },
+      end: { ...end },
+      width,
+      color,
+      life,
+      maxLife: life,
+    });
+    if (this.motionTrails.length > 18) {
+      this.motionTrails.shift();
+    }
+    this.trailTimer = 35;
+  }
+
+  #maybeCreateTrails({ frontShoulder, frontHand, frontHip, frontFoot, palette }) {
+    if (!this.currentAttack || !this.isAttacking()) return;
+    const attack = this.currentAttack.name;
+    if (attack === 'light jab') {
+      this.#addTrailSegment({
+        start: frontShoulder,
+        end: frontHand,
+        width: 6,
+        color: palette.glove,
+        life: 210,
+      });
+    } else if (attack === 'heavy kick') {
+      this.#addTrailSegment({
+        start: frontHip,
+        end: frontFoot,
+        width: 9,
+        color: palette.boot,
+        life: 250,
+      });
+    } else if (attack === 'dragon upper') {
+      this.#addTrailSegment({
+        start: frontShoulder,
+        end: frontHand,
+        width: 8,
+        color: '#ffd27a',
+        life: 300,
+      });
+    }
+  }
+
+  #computePoseTargets() {
+    if (!this.poseAngles) {
+      this.poseAngles = this.#defaultPose();
+    }
+
+    const cycle = Math.sin(this.stateTime / 140);
+    const targets = {
+      frontArm: -0.3,
+      backArm: 0.45,
+      frontLeg: 0.18,
+      backLeg: -0.22,
+      spine: -0.08,
+    };
+
+    if (this.state === 'walk') {
+      targets.frontArm -= cycle * 0.75;
+      targets.backArm += cycle * 0.65;
+      targets.frontLeg -= cycle * 0.4;
+      targets.backLeg += cycle * 0.4;
+      targets.spine = -0.04 - cycle * 0.05;
+    }
+
+    if (!this.grounded) {
+      targets.frontLeg = -0.15;
+      targets.backLeg = -0.45;
+      targets.frontArm = -0.6;
+      targets.backArm = 0.15;
+      targets.spine = -0.25;
+    }
+
+    if (this.crouching) {
+      targets.frontLeg = 0.65;
+      targets.backLeg = -0.6;
+      targets.frontArm = 0.22;
+      targets.backArm = -0.35;
+      targets.spine = 0.25;
+    }
+
+    if (this.state === 'block' || this.state === 'blockstun') {
+      targets.frontArm = 0.85;
+      targets.backArm = -0.75;
+      targets.spine = 0.12;
+    }
+
+    if (this.state === 'hitstun') {
+      targets.frontArm = -1.0;
+      targets.backArm = -0.3;
+      targets.frontLeg = -0.35;
+      targets.backLeg = -0.55;
+      targets.spine = 0.28;
+    }
+
+    if (this.state === 'knockdown' || this.state === 'defeat') {
+      targets.frontArm = -1.3;
+      targets.backArm = -0.9;
+      targets.frontLeg = -0.75;
+      targets.backLeg = -0.85;
+      targets.spine = 0.35;
+    }
+
+    if (this.state === 'victory') {
+      targets.frontArm = -1.2;
+      targets.backArm = -0.2;
+      targets.frontLeg = 0.05;
+      targets.backLeg = -0.32;
+      targets.spine = -0.35;
+    }
+
+    if (this.state === 'attack' && this.currentAttack) {
+      const attack = this.currentAttack.name;
+      if (attack === 'light jab') {
+        targets.frontArm = -1.55;
+        targets.backArm = 0.55;
+        targets.frontLeg = 0.05;
+        targets.spine = -0.25;
+      } else if (attack === 'heavy kick') {
+        targets.frontLeg = -1.3;
+        targets.backLeg = 0.3;
+        targets.frontArm = -0.35;
+        targets.backArm = 0.8;
+        targets.spine = -0.45;
+      } else if (attack === 'dragon upper') {
+        targets.frontArm = -1.7;
+        targets.backArm = -0.35;
+        targets.frontLeg = -0.2;
+        targets.backLeg = -0.55;
+        targets.spine = -0.6;
+      }
+    }
+
+    return targets;
+  }
+
+  #defaultPose() {
+    return {
+      frontArm: -0.3,
+      backArm: 0.45,
+      frontLeg: 0.18,
+      backLeg: -0.22,
+      spine: -0.08,
+    };
   }
 }
 
@@ -614,4 +744,30 @@ function shade(hex, delta) {
   b = adjust(b);
 
   return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
+}
+
+function colorWithAlpha(hex, alpha) {
+  const normalized = hex.replace('#', '');
+  const value = normalized.length === 3
+    ? parseInt(normalized.split('').map((c) => c + c).join(''), 16)
+    : parseInt(normalized.padStart(6, '0'), 16);
+  const r = (value >> 16) & 0xff;
+  const g = (value >> 8) & 0xff;
+  const b = value & 0xff;
+  return `rgba(${r}, ${g}, ${b}, ${clamp(alpha, 0, 1).toFixed(3)})`;
+}
+
+function lerpAngle(current, target, alpha) {
+  const twoPi = Math.PI * 2;
+  let delta = (target - current) % twoPi;
+  if (delta > Math.PI) {
+    delta -= twoPi;
+  } else if (delta < -Math.PI) {
+    delta += twoPi;
+  }
+  return current + delta * clamp(alpha, 0, 1);
+}
+
+function clamp(value, min, max) {
+  return Math.min(Math.max(value, min), max);
 }
